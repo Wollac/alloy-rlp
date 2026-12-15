@@ -1,9 +1,68 @@
 use proc_macro2::TokenStream;
 use quote::quote;
 use syn::{
-    parse_quote, Attribute, DataStruct, Error, Field, GenericParam, Generics, Meta, Result, Type,
-    TypePath,
+    parse_quote, Attribute, DataStruct, Error, Field, Fields, GenericParam, Generics, Meta, Result,
+    Type, TypePath,
 };
+
+#[derive(Default, Clone, Copy)]
+pub(crate) struct TrailingOpts {
+    pub enabled: bool,
+    pub no_gaps: bool,
+    pub canonical: bool,
+}
+
+pub(crate) fn parse_trailing_opts(attrs: &[Attribute]) -> Result<TrailingOpts> {
+    let mut opts = TrailingOpts::default();
+    for attr in attrs {
+        if attr.path().is_ident("rlp") {
+            if let Meta::List(meta) = &attr.meta {
+                meta.parse_nested_meta(|meta| {
+                    if meta.path.is_ident("trailing") {
+                        opts.enabled = true;
+                        if meta.input.peek(syn::token::Paren) {
+                            meta.parse_nested_meta(|inner| {
+                                if inner.path.is_ident("no_gaps") {
+                                    opts.no_gaps = true;
+                                } else if inner.path.is_ident("canonical") {
+                                    opts.canonical = true;
+                                } else {
+                                    return Err(inner.error(
+                                        "unknown `trailing` option, expected `no_gaps` or `canonical`",
+                                    ));
+                                }
+                                Ok(())
+                            })?;
+                        }
+                        Ok(())
+                    } else {
+                        Err(meta.error("unknown `rlp` attribute, expected `trailing`"))
+                    }
+                })?;
+            }
+        }
+    }
+    Ok(opts)
+}
+
+/// Rejects unknown options in the fields' `#[rlp(...)]` attributes.
+pub(crate) fn validate_field_attrs(fields: &Fields) -> Result<()> {
+    for attr in fields.iter().flat_map(|field| &field.attrs) {
+        if attr.path().is_ident("rlp") {
+            if let Meta::List(meta) = &attr.meta {
+                meta.parse_nested_meta(|meta| {
+                    if meta.path.is_ident("skip") || meta.path.is_ident("default") {
+                        Ok(())
+                    } else {
+                        Err(meta
+                            .error("unknown `rlp` field attribute, expected `skip` or `default`"))
+                    }
+                })?;
+            }
+        }
+    }
+    Ok(())
+}
 
 pub(crate) const EMPTY_STRING_CODE: u8 = 0x80;
 
@@ -25,12 +84,14 @@ pub(crate) fn attributes_include(attrs: &[Attribute], attr_name: &str) -> bool {
     for attr in attrs {
         if attr.path().is_ident("rlp") {
             if let Meta::List(meta) = &attr.meta {
-                let mut is_attr = false;
+                let mut found = false;
                 let _ = meta.parse_nested_meta(|meta| {
-                    is_attr = meta.path.is_ident(attr_name);
+                    if meta.path.is_ident(attr_name) {
+                        found = true;
+                    }
                     Ok(())
                 });
-                if is_attr {
+                if found {
                     return true;
                 }
             }
@@ -40,14 +101,28 @@ pub(crate) fn attributes_include(attrs: &[Attribute], attr_name: &str) -> bool {
 }
 
 pub(crate) fn is_optional(field: &Field) -> bool {
+    option_inner_type(field).is_some()
+}
+
+/// Extracts the inner type `T` from an `Option<T>` field, or returns `None` if the field is not
+/// an `Option`.
+pub(crate) fn option_inner_type(field: &Field) -> Option<&syn::Type> {
     if let Type::Path(TypePath { qself, path }) = &field.ty {
-        qself.is_none()
+        if qself.is_none()
             && path.leading_colon.is_none()
             && path.segments.len() == 1
             && path.segments.first().unwrap().ident == "Option"
-    } else {
-        false
+        {
+            if let syn::PathArguments::AngleBracketed(args) =
+                &path.segments.first().unwrap().arguments
+            {
+                if let Some(syn::GenericArgument::Type(inner)) = args.args.first() {
+                    return Some(inner);
+                }
+            }
+        }
     }
+    None
 }
 
 pub(crate) fn field_ident(index: usize, field: &syn::Field) -> TokenStream {

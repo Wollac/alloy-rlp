@@ -1,6 +1,12 @@
-use crate::{Error, Header, Result};
+use crate::{Error, Header, Result, EMPTY_STRING_CODE};
 use bytes::{Bytes, BytesMut};
-use core::marker::{PhantomData, PhantomPinned};
+use core::{
+    marker::{PhantomData, PhantomPinned},
+    mem::size_of,
+    num::{NonZeroU128, NonZeroU16, NonZeroU32, NonZeroU64, NonZeroU8, NonZeroUsize},
+};
+
+const NON_ZERO_INTEGER_ERROR: &str = "non-zero integer cannot be zero";
 
 /// A type that can be decoded from an RLP blob.
 pub trait Decodable: Sized {
@@ -59,9 +65,41 @@ impl Decodable for bool {
 impl<const N: usize> Decodable for [u8; N] {
     #[inline]
     fn decode(from: &mut &[u8]) -> Result<Self> {
-        let bytes = Header::decode_bytes(from, false)?;
-        Self::try_from(bytes).map_err(|_| Error::UnexpectedLength)
+        // A canonical short string of exactly `N` bytes: the header is a single known byte.
+        if N > 1 && N < 56 {
+            if let Some((&b, rest)) = from.split_first() {
+                if b == EMPTY_STRING_CODE + N as u8 && rest.len() >= N {
+                    let (array, rest) = rest.split_at(N);
+                    *from = rest;
+                    return Ok(array.try_into().unwrap());
+                }
+            }
+        }
+
+        // A canonical long string of exactly `N` bytes: `0xB8 N` or `0xB9 N_hi N_lo`.
+        if N >= 56 && N <= 0xFFFF {
+            let [hi, lo] = (N as u16).to_be_bytes();
+            let (header, len) = if N <= 0xFF { ([0xB8, lo, 0], 2) } else { ([0xB9, hi, lo], 3) };
+            if let Some(rest) = from.strip_prefix(&header[..len]) {
+                if rest.len() >= N {
+                    let (array, rest) = rest.split_at(N);
+                    *from = rest;
+                    return Ok(array.try_into().unwrap());
+                }
+            }
+        }
+
+        decode_array_slow(from)
     }
+}
+
+/// Decodes an `N`-byte array through the generic string path.
+///
+/// Outlined so that the array fast paths stay small enough to inline into callers.
+#[inline(never)]
+fn decode_array_slow<const N: usize>(from: &mut &[u8]) -> Result<[u8; N]> {
+    let bytes = Header::decode_bytes(from, false)?;
+    bytes.try_into().map_err(|_| Error::UnexpectedLength)
 }
 
 macro_rules! decode_integer {
@@ -69,14 +107,85 @@ macro_rules! decode_integer {
         impl Decodable for $t {
             #[inline]
             fn decode(buf: &mut &[u8]) -> Result<Self> {
-                let bytes = Header::decode_bytes(buf, false)?;
-                static_left_pad(bytes).map(<$t>::from_be_bytes)
+                const N: usize = size_of::<$t>();
+
+                if let Some(&b) = buf.first() {
+                    if b < EMPTY_STRING_CODE {
+                        if b == 0 {
+                            return Err(Error::LeadingZero);
+                        }
+                        *buf = &buf[1..];
+                        return Ok(b as $t);
+                    }
+
+                    let len = (b - EMPTY_STRING_CODE) as usize;
+                    if len == 0 {
+                        *buf = &buf[1..];
+                        return Ok(0);
+                    }
+
+                    if len <= N {
+                        if let Some(payload) = buf.get(1..=len) {
+                            let first = payload[0];
+                            if len == 1 {
+                                if first < EMPTY_STRING_CODE {
+                                    return Err(Error::NonCanonicalSingleByte);
+                                }
+                            } else if first == 0 {
+                                return Err(Error::LeadingZero);
+                            }
+
+                            // Load a full `N` bytes and shift out the ones that follow the
+                            // payload. At the end of `buf`, fold the payload instead.
+                            let value = match buf.get(1..=N).map(<[u8; N]>::try_from) {
+                                Some(Ok(word)) => {
+                                    <$t>::from_be_bytes(word) >> (<$t>::BITS as usize - 8 * len)
+                                }
+                                _ => payload.iter().fold(0u128, |v, &x| v << 8 | x as u128) as $t,
+                            };
+                            *buf = &buf[1 + len..];
+                            return Ok(value);
+                        }
+                    }
+                }
+
+                decode_integer_slow::<N>(buf).map(<$t>::from_be_bytes)
             }
         }
     )+};
 }
 
 decode_integer!(u8, u16, u32, u64, usize, u128);
+
+/// Decodes the big-endian bytes of an `N`-byte integer through the generic string path.
+///
+/// Outlined so that the integer fast path stays small enough to inline into callers.
+#[inline(never)]
+fn decode_integer_slow<const N: usize>(buf: &mut &[u8]) -> Result<[u8; N]> {
+    static_left_pad(Header::decode_bytes(buf, false)?)
+}
+
+macro_rules! decode_nonzero_integer {
+    ($($t:ty => $inner:ty),+ $(,)?) => {$(
+        impl Decodable for $t {
+            #[inline]
+            fn decode(buf: &mut &[u8]) -> Result<Self> {
+                <$inner>::decode(buf).and_then(|value| {
+                    <$t>::new(value).ok_or(Error::Custom(NON_ZERO_INTEGER_ERROR))
+                })
+            }
+        }
+    )+};
+}
+
+decode_nonzero_integer! {
+    NonZeroU8 => u8,
+    NonZeroU16 => u16,
+    NonZeroU32 => u32,
+    NonZeroU64 => u64,
+    NonZeroUsize => usize,
+    NonZeroU128 => u128,
+}
 
 impl Decodable for Bytes {
     #[inline]
@@ -99,15 +208,25 @@ impl Decodable for alloc::string::String {
     }
 }
 
+/// Decodes an RLP list and appends each item to the provided vector.
+///
+/// # Errors
+///
+/// Returns an error if the input is not a valid RLP list or any item fails to decode.
+#[inline]
+pub fn decode_append<T: Decodable>(buf: &mut &[u8], out: &mut alloc::vec::Vec<T>) -> Result<()> {
+    let mut payload = Header::decode_bytes(buf, true)?;
+    while !payload.is_empty() {
+        out.push(T::decode(&mut payload)?);
+    }
+    Ok(())
+}
+
 impl<T: Decodable> Decodable for alloc::vec::Vec<T> {
     #[inline]
     fn decode(buf: &mut &[u8]) -> Result<Self> {
-        let mut bytes = Header::decode_bytes(buf, true)?;
         let mut vec = Self::new();
-        let payload_view = &mut bytes;
-        while !payload_view.is_empty() {
-            vec.push(T::decode(payload_view)?);
-        }
+        decode_append(buf, &mut vec)?;
         Ok(vec)
     }
 }
@@ -236,7 +355,10 @@ pub(crate) fn static_left_pad<const N: usize>(data: &[u8]) -> Result<[u8; N]> {
 mod tests {
     use super::*;
     use crate::{encode, Encodable};
-    use core::fmt::Debug;
+    use core::{
+        fmt::Debug,
+        num::{NonZeroU128, NonZeroU16, NonZeroU32, NonZeroU64, NonZeroU8, NonZeroUsize},
+    };
     use hex_literal::hex;
 
     #[allow(unused_imports)]
@@ -303,6 +425,92 @@ mod tests {
     }
 
     #[test]
+    fn rlp_fixed_length_followed_by_trailing_bytes() {
+        let tail = hex!("ffeeddccbbaa9988");
+
+        let mut buf = &hex!("8D6F62636465666768696A6B6C6Dffeeddccbbaa9988")[..];
+        assert_eq!(<[u8; 13]>::decode(&mut buf), Ok(hex!("6f62636465666768696a6b6c6d")));
+        assert_eq!(buf, tail);
+
+        let input = &hex!("8D6F62636465666768696A6B6C6Dffeeddccbbaa9988")[..];
+        assert_eq!(<[u8; 12]>::decode(&mut &input[..]), Err(Error::UnexpectedLength));
+        assert_eq!(<[u8; 14]>::decode(&mut &input[..]), Err(Error::UnexpectedLength));
+
+        assert_eq!(<[u8; 13]>::decode(&mut &hex!("8D6F6263")[..]), Err(Error::InputTooShort));
+
+        let mut buf = &hex!("8105ffeeddccbbaa9988")[..];
+        assert_eq!(<[u8; 1]>::decode(&mut buf), Err(Error::NonCanonicalSingleByte));
+
+        let mut buf = &hex!("8180ffeeddccbbaa9988")[..];
+        assert_eq!(<[u8; 1]>::decode(&mut buf), Ok([0x80]));
+        assert_eq!(buf, tail);
+    }
+
+    #[test]
+    fn rlp_fixed_length_long_strings() {
+        fn encode(len: usize, payload: &[u8]) -> Vec<u8> {
+            let mut out = Vec::new();
+            Header { list: false, payload_length: len }.encode(&mut out);
+            out.extend_from_slice(payload);
+            out
+        }
+
+        fn check<const N: usize>() {
+            let payload: Vec<u8> = (0..N).map(|i| i as u8 | 1).collect();
+            let array = <[u8; N]>::try_from(&payload[..]).unwrap();
+            let tail = hex!("ffeeddcc");
+
+            let encoded = encode(N, &payload);
+            let header_len = encoded.len() - N;
+            assert_eq!(header_len, if N <= 0xFF { 2 } else { 3 });
+
+            let mut buf = &encoded[..];
+            assert_eq!(<[u8; N]>::decode(&mut buf), Ok(array));
+            assert!(buf.is_empty());
+
+            let with_tail = [&encoded[..], &tail].concat();
+            let mut buf = &with_tail[..];
+            assert_eq!(<[u8; N]>::decode(&mut buf), Ok(array));
+            assert_eq!(buf, tail);
+
+            for len in [0, 1, header_len, header_len + 1, encoded.len() - 1] {
+                let mut buf = &encoded[..len];
+                assert_eq!(<[u8; N]>::decode(&mut buf), Err(Error::InputTooShort), "len {len}");
+            }
+
+            // The header declares one byte more or fewer than the array holds.
+            let longer = encode(N + 1, &[&payload[..], &[1]].concat());
+            assert_eq!(<[u8; N]>::decode(&mut &longer[..]), Err(Error::UnexpectedLength));
+            let shorter = encode(N - 1, &payload[..N - 1]);
+            assert_eq!(<[u8; N]>::decode(&mut &shorter[..]), Err(Error::UnexpectedLength));
+
+            // A list header is not a string.
+            let mut list = encoded.clone();
+            list[0] += 0x40;
+            assert_eq!(<[u8; N]>::decode(&mut &list[..]), Err(Error::UnexpectedList));
+        }
+
+        check::<56>();
+        check::<255>();
+        check::<256>();
+        check::<257>();
+        check::<0x0102>();
+        check::<0xFFFF>();
+
+        // The length bytes are big-endian.
+        let buf = [&[0xB9, 0x02, 0x01][..], &[1; 0x0102]].concat();
+        assert_eq!(<[u8; 0x0102]>::decode(&mut &buf[..]), Err(Error::InputTooShort));
+
+        // Length-of-length mismatches and leading zeros in the length are not canonical.
+        let buf = [&[0xB9, 0x00, 0xFF][..], &[1; 255]].concat();
+        assert_eq!(<[u8; 255]>::decode(&mut &buf[..]), Err(Error::LeadingZero));
+        let buf = [&[0xB8, 0x37][..], &[1; 55]].concat();
+        assert_eq!(<[u8; 55]>::decode(&mut &buf[..]), Err(Error::NonCanonicalSize));
+        let buf = [&[0xBA, 0x00, 0x01, 0x00][..], &[1; 256]].concat();
+        assert_eq!(<[u8; 256]>::decode(&mut &buf[..]), Err(Error::LeadingZero));
+    }
+
+    #[test]
     fn rlp_u64() {
         check_decode([
             (Ok(9_u64), &hex!("09")[..]),
@@ -324,11 +532,103 @@ mod tests {
     }
 
     #[test]
+    fn rlp_uints_followed_by_trailing_bytes() {
+        fn check<T: Decodable + PartialEq + Debug>(input: &[u8], expected: Result<T>, rest: &[u8]) {
+            let mut buf = input;
+            assert_eq!(T::decode(&mut buf), expected, "input: {}", hex::encode(input));
+            if expected.is_ok() {
+                assert_eq!(buf, rest, "input: {}", hex::encode(input));
+            }
+        }
+
+        let tail = hex!("ffeeddccbbaa99887766554433221100");
+
+        for (header, value) in
+            [(&hex!("80")[..], 0), (&hex!("09")[..], 9), (&hex!("8180")[..], 0x80)]
+        {
+            let input = [header, &tail].concat();
+            check(&input, Ok(value as u8), &tail);
+            check(&input, Ok(value as u16), &tail);
+            check(&input, Ok(value as u32), &tail);
+            check(&input, Ok(value as u64), &tail);
+            check(&input, Ok(value as usize), &tail);
+            check(&input, Ok(value as u128), &tail);
+        }
+
+        let input = [&hex!("820505")[..], &tail].concat();
+        check::<u8>(&input, Err(Error::Overflow), &[]);
+        check(&input, Ok(0x0505_u16), &tail);
+        check(&input, Ok(0x0505_u32), &tail);
+        check(&input, Ok(0x0505_u64), &tail);
+        check(&input, Ok(0x0505_usize), &tail);
+        check(&input, Ok(0x0505_u128), &tail);
+
+        let input = [&hex!("88ffffffffffffffff")[..], &tail].concat();
+        check::<u32>(&input, Err(Error::Overflow), &[]);
+        check(&input, Ok(u64::MAX), &tail);
+        if usize::BITS == 64 {
+            check(&input, Ok(u64::MAX as usize), &tail);
+        } else {
+            check::<usize>(&input, Err(Error::Overflow), &[]);
+        }
+        check(&input, Ok(u64::MAX as u128), &tail);
+
+        let input = [&hex!("90112233445566778899aabbccddeeff00")[..], &tail].concat();
+        check(&input, Ok(0x1122_3344_5566_7788_99aa_bbcc_ddee_ff00_u128), &tail);
+
+        let input = [&hex!("8105")[..], &tail].concat();
+        check::<u8>(&input, Err(Error::NonCanonicalSingleByte), &[]);
+        check::<u64>(&input, Err(Error::NonCanonicalSingleByte), &[]);
+        check::<u128>(&input, Err(Error::NonCanonicalSingleByte), &[]);
+
+        let input = [&hex!("8200f4")[..], &tail].concat();
+        check::<u16>(&input, Err(Error::LeadingZero), &[]);
+        check::<u64>(&input, Err(Error::LeadingZero), &[]);
+        check::<u128>(&input, Err(Error::LeadingZero), &[]);
+
+        let input = [&hex!("00")[..], &tail].concat();
+        check::<u8>(&input, Err(Error::LeadingZero), &[]);
+        check::<u64>(&input, Err(Error::LeadingZero), &[]);
+    }
+
+    #[test]
+    fn rlp_nonzero_uints() {
+        check_decode([(Ok(NonZeroU8::new(9).unwrap()), &hex!("09")[..])]);
+        check_decode([(Ok(NonZeroU16::new(0x0505).unwrap()), &hex!("820505")[..])]);
+        check_decode([(Ok(NonZeroU32::new(0xCE0505).unwrap()), &hex!("83CE0505")[..])]);
+        check_decode([(Ok(NonZeroU64::new(0xCE05050505).unwrap()), &hex!("85CE05050505")[..])]);
+        check_decode([(Ok(NonZeroUsize::new(0x80).unwrap()), &hex!("8180")[..])]);
+        check_decode([(
+            Ok(NonZeroU128::new(0x10203E405060708090A0B0C0D0E0F2).unwrap()),
+            &hex!("8f10203e405060708090a0b0c0d0e0f2")[..],
+        )]);
+        check_decode::<NonZeroU8, _>([(
+            Err(Error::Custom(NON_ZERO_INTEGER_ERROR)),
+            &hex!("80")[..],
+        )]);
+        check_decode::<NonZeroU8, _>([(Err(Error::LeadingZero), &hex!("00")[..])]);
+    }
+
+    #[test]
     fn rlp_vectors() {
         check_decode::<Vec<u64>, _>([
             (Ok(vec![]), &hex!("C0")[..]),
             (Ok(vec![0xBBCCB5_u64, 0xFFC0B5_u64]), &hex!("C883BBCCB583FFC0B5")[..]),
         ])
+    }
+
+    #[test]
+    fn rlp_decode_append_appends_to_existing_vec() {
+        let mut input = &hex!("C883BBCCB583FFC0B5")[..];
+        let mut values = Vec::with_capacity(4);
+        values.push(0x01);
+        let capacity = values.capacity();
+
+        decode_append::<u64>(&mut input, &mut values).unwrap();
+
+        assert!(input.is_empty());
+        assert_eq!(values, vec![0x01, 0xBBCCB5_u64, 0xFFC0B5_u64]);
+        assert_eq!(values.capacity(), capacity);
     }
 
     #[cfg(feature = "std")]

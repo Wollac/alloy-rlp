@@ -4,14 +4,14 @@
     html_favicon_url = "https://raw.githubusercontent.com/alloy-rs/core/main/assets/favicon.ico"
 )]
 #![cfg_attr(not(feature = "std"), no_std)]
-#![cfg_attr(docsrs, feature(doc_cfg, doc_auto_cfg))]
+#![cfg_attr(docsrs, feature(doc_cfg))]
 
 #[macro_use]
 #[allow(unused_imports)]
 extern crate alloc;
 
 mod decode;
-pub use decode::{decode_exact, Decodable, Rlp};
+pub use decode::{decode_append, decode_exact, Decodable, Rlp};
 
 mod error;
 pub use error::{Error, Result};

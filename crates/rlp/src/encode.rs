@@ -3,6 +3,7 @@ use bytes::{BufMut, Bytes, BytesMut};
 use core::{
     borrow::Borrow,
     marker::{PhantomData, PhantomPinned},
+    num::{NonZeroU128, NonZeroU16, NonZeroU32, NonZeroU64, NonZeroU8, NonZeroUsize},
 };
 
 #[allow(unused_imports)]
@@ -26,6 +27,15 @@ pub trait Encodable {
         let mut out = Vec::new();
         self.encode(&mut out);
         out.len()
+    }
+
+    /// Encodes the type into the `out` buffer, given `length == self.length()`.
+    ///
+    /// The output is unspecified if `length` differs from `self.length()`.
+    #[doc(hidden)]
+    #[inline]
+    fn encode_with_length(&self, _length: usize, out: &mut dyn BufMut) {
+        self.encode(out)
     }
 }
 
@@ -194,6 +204,33 @@ macro_rules! uint_impl {
 
 uint_impl!(u8, u16, u32, u64, usize, u128);
 
+macro_rules! nonzero_uint_impl {
+    ($($t:ty => $inner:ty),+ $(,)?) => {$(
+        impl Encodable for $t {
+            #[inline]
+            fn length(&self) -> usize {
+                self.get().length()
+            }
+
+            #[inline]
+            fn encode(&self, out: &mut dyn BufMut) {
+                self.get().encode(out);
+            }
+        }
+
+        impl_max_encoded_len!($t, <$inner as MaxEncodedLenAssoc>::LEN);
+    )+};
+}
+
+nonzero_uint_impl! {
+    NonZeroU8 => u8,
+    NonZeroU16 => u16,
+    NonZeroU32 => u32,
+    NonZeroU64 => u64,
+    NonZeroUsize => usize,
+    NonZeroU128 => u128,
+}
+
 impl<T: Encodable> Encodable for Vec<T> {
     #[inline]
     fn length(&self) -> usize {
@@ -203,6 +240,25 @@ impl<T: Encodable> Encodable for Vec<T> {
     #[inline]
     fn encode(&self, out: &mut dyn BufMut) {
         encode_list(self, out)
+    }
+
+    #[inline]
+    fn encode_with_length(&self, length: usize, out: &mut dyn BufMut) {
+        Header { list: true, payload_length: payload_length_from_length(length) }.encode(out);
+        for value in self {
+            value.encode(out);
+        }
+    }
+}
+
+#[inline]
+const fn payload_length_from_length(length: usize) -> usize {
+    let header_length = length_of_length(length - 1);
+    let payload_length = length - header_length;
+    if length_of_length(payload_length) == header_length {
+        payload_length
+    } else {
+        payload_length + 1
     }
 }
 
@@ -218,6 +274,11 @@ macro_rules! deref_impl {
             #[inline]
             fn encode(&self, out: &mut dyn BufMut) {
                 (**self).encode(out)
+            }
+
+            #[inline]
+            fn encode_with_length(&self, length: usize, out: &mut dyn BufMut) {
+                (**self).encode_with_length(length, out)
             }
         }
     )+};
@@ -294,8 +355,9 @@ mod std_support {
 /// Prefer using [`encode_fixed_size`] if a type implements [`MaxEncodedLen`].
 #[inline]
 pub fn encode<T: Encodable>(value: T) -> Vec<u8> {
-    let mut out = Vec::with_capacity(value.length());
-    value.encode(&mut out);
+    let length = value.length();
+    let mut out = Vec::with_capacity(length);
+    value.encode_with_length(length, &mut out);
     out
 }
 
@@ -386,6 +448,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use core::num::{NonZeroU128, NonZeroU16, NonZeroU32, NonZeroU64, NonZeroU8, NonZeroUsize};
     use hex_literal::hex;
 
     fn encoded_list<T: Encodable + Clone>(t: &[T]) -> BytesMut {
@@ -490,6 +553,22 @@ mod tests {
         // uint_rlp_test!(u256_fixtures());
     }
 
+    #[test]
+    fn rlp_nonzero_uints() {
+        uint_rlp_test!([(NonZeroU8::new(1).unwrap(), &hex!("01")[..])]);
+        uint_rlp_test!([(NonZeroU16::new(0x400).unwrap(), &hex!("820400")[..])]);
+        uint_rlp_test!([(NonZeroU32::new(0xFFCCB5).unwrap(), &hex!("83ffccb5")[..])]);
+        uint_rlp_test!([(
+            NonZeroU64::new(0xFFCCB5DDFFEE1483).unwrap(),
+            &hex!("88ffccb5ddffee1483")[..]
+        )]);
+        uint_rlp_test!([(NonZeroUsize::new(0x80).unwrap(), &hex!("8180")[..])]);
+        uint_rlp_test!([(
+            NonZeroU128::new(0x10203E405060708090A0B0C0D0E0F2).unwrap(),
+            &hex!("8f10203e405060708090a0b0c0d0e0f2")[..],
+        )]);
+    }
+
     /*
     #[cfg(feature = "ethnum")]
     fn u256_fixtures() -> impl IntoIterator<Item = (ethnum::U256, &'static [u8])> {
@@ -564,6 +643,30 @@ mod tests {
         uint_rlp_test!(eth_u512_fixtures());
     }
     */
+
+    #[test]
+    fn payload_length_from_length_is_exact() {
+        // Covers the 0-, 1-, 2- and 3-byte length-of-length ranges, and their boundaries.
+        for p in (0..70_000usize).chain([(1 << 24) - 1, 1 << 24]) {
+            let l = p + length_of_length(p);
+            assert_eq!(payload_length_from_length(l), p, "{p}");
+        }
+    }
+
+    #[test]
+    fn list_encode_with_length() {
+        // Payload lengths around the 55/56, 255/256 and 65535/65536 boundaries.
+        for n in [0, 1, 54, 55, 56, 57, 254, 255, 256, 257, 65_534, 65_535, 65_536, 65_537] {
+            let list = vec![0x7fu8; n];
+            let length = list.length();
+            let mut out = Vec::new();
+            list.encode_with_length(length, &mut out);
+            let mut expected = Vec::new();
+            list.encode(&mut expected);
+            assert_eq!(out, expected, "{n}");
+            assert_eq!(out.len(), length, "{n}");
+        }
+    }
 
     #[test]
     fn rlp_list() {
